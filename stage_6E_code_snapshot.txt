@@ -1,0 +1,2774 @@
+
+
+========== matching\publication_matcher.py ==========
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from database.models import Publication, Trial, TrialPublication
+
+NCT_PATTERN = re.compile(r"NCT\d{8}", re.IGNORECASE)
+
+
+def _normalize_title(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (value or "").casefold()).strip()
+
+
+class PublicationMatcher:
+    """Links registry trials to publications using explicit NCT IDs, then DOI/title metadata."""
+
+    def __init__(self, db: Session):
+        self.db = db
+
+    def match_all(self) -> dict[str, int]:
+        trials = self.db.query(Trial).all()
+        publications = self.db.query(Publication).all()
+        by_nct = {trial.nct_id.upper(): trial for trial in trials}
+        created = 0
+        already_linked = 0
+
+        for publication in publications:
+            candidates: list[tuple[Trial, str, float]] = []
+
+            mentioned = set(
+                str(x).upper() for x in (publication.trial_ids_mentioned or [])
+            )
+            mentioned.update(x.upper() for x in NCT_PATTERN.findall(
+                f"{publication.title} {publication.abstract}"
+            ))
+            for nct_id in mentioned:
+                trial = by_nct.get(nct_id)
+                if trial:
+                    candidates.append((trial, "nct_identifier", 1.0))
+
+            # Conservative title matching: only exact normalized equality is automatic.
+            if not candidates and publication.title:
+                pub_title = _normalize_title(publication.title)
+                if len(pub_title) >= 30:
+                    for trial in trials:
+                        trial_title = _normalize_title(trial.title)
+                        if pub_title == trial_title:
+                            candidates.append((trial, "exact_title", 0.90))
+
+            for trial, method, confidence in candidates:
+                existing = self.db.query(TrialPublication).filter_by(
+                    nct_id=trial.nct_id, pmid=publication.pmid
+                ).one_or_none()
+                if existing:
+                    already_linked += 1
+                    if confidence > existing.match_confidence:
+                        existing.match_method = method
+                        existing.match_confidence = confidence
+                    continue
+
+                self.db.add(TrialPublication(
+                    nct_id=trial.nct_id,
+                    pmid=publication.pmid,
+                    match_method=method,
+                    match_confidence=confidence,
+                    verified=(confidence == 1.0),
+                ))
+                created += 1
+
+        self.db.commit()
+        return {"created": created, "already_linked": already_linked}
+
+    def publications_for_trial(self, nct_id: str) -> list[Publication]:
+        return (
+            self.db.query(Publication)
+            .join(TrialPublication)
+            .filter(TrialPublication.nct_id == nct_id.upper())
+            .order_by(TrialPublication.match_confidence.desc())
+            .all()
+        )
+
+
+========== services\evidence_verification_service.py ==========
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from database.models import (
+    AuditLog,
+    Evidence,
+    Finding,
+    Investigation,
+    Trial,
+    TrialPublication,
+)
+from ingestion.clinicaltrials import fetch_trial_by_nct, upsert_trials
+from ingestion.pubmed import fetch_pubmed_queries, upsert_publications
+from matching.publication_matcher import PublicationMatcher
+
+logger = logging.getLogger(__name__)
+
+NCT_PATTERN = re.compile(r"^NCT\d{8}$", re.IGNORECASE)
+
+
+class EvidenceVerificationService:
+    """
+    Refresh registry records and search PubMed for existing findings.
+
+    Verification observations are appended to Evidence records and to
+    Finding.evidence_summary. Existing reassessment history and human
+    review decisions are preserved.
+    """
+
+    VERSION = "1.1"
+    MAX_QUERIES_PER_FINDING = 4
+    DEFAULT_MAX_RECORDS_PER_QUERY = 50
+
+    def __init__(self, db: Session):
+        self.db = db
+
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _iso_now() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    @staticmethod
+    def _safe_text(value: Any, limit: int = 500) -> str:
+        if value is None:
+            return ""
+        return str(value).strip()[:limit]
+
+    @staticmethod
+    def _quote_pubmed_phrase(value: str) -> str:
+        cleaned = re.sub(r"\s+", " ", (value or "")).strip()
+        cleaned = cleaned.replace('"', "")
+        return f'"{cleaned}"'
+
+    def _get_trial(self, nct_id: str) -> Trial | None:
+        return self.db.get(Trial, nct_id.upper())
+
+    def _build_pubmed_queries(self, trial: Trial) -> list[str]:
+        """
+        Generate a bounded set of targeted searches.
+
+        These searches are discovery strategies, not an exhaustive literature
+        search. Each exact query is retained in verification history.
+        """
+        queries: list[str] = []
+
+        nct_id = (trial.nct_id or "").strip().upper()
+        if NCT_PATTERN.fullmatch(nct_id):
+            queries.append(f'"{nct_id}"[All Fields]')
+
+        title = self._safe_text(trial.title, 250)
+        if len(title) >= 15:
+            queries.append(f'{self._quote_pubmed_phrase(title)}[Title]')
+
+        sponsor = ""
+        if trial.sponsor:
+            sponsor = self._safe_text(trial.sponsor.name, 150)
+
+        interventions = [
+            self._safe_text(item, 100)
+            for item in (trial.interventions or [])
+            if self._safe_text(item, 100)
+        ]
+
+        if sponsor and title:
+            queries.append(
+                f'{self._quote_pubmed_phrase(sponsor)}[Affiliation] '
+                f'AND {self._quote_pubmed_phrase(title)}[Title/Abstract]'
+            )
+
+        if title and interventions:
+            queries.append(
+                f'{self._quote_pubmed_phrase(title)}[Title/Abstract] '
+                f'AND {self._quote_pubmed_phrase(interventions[0])}[Title/Abstract]'
+            )
+
+        return list(dict.fromkeys(queries))[:self.MAX_QUERIES_PER_FINDING]
+
+    def _save_evidence(
+        self,
+        finding: Finding,
+        source_type: str,
+        source_id: str,
+        source_url: str,
+        excerpt: str,
+        metadata: dict[str, Any],
+        observed_at: datetime,
+    ) -> Evidence:
+        record = Evidence(
+            finding_id=finding.id,
+            source_type=source_type,
+            source_id=source_id or "",
+            source_url=source_url or "",
+            excerpt=excerpt or "",
+            metadata_json=metadata,
+            observed_at=observed_at,
+        )
+        self.db.add(record)
+        return record
+
+    def _append_verification_history(
+        self,
+        finding: Finding,
+        record: dict[str, Any],
+    ) -> None:
+        existing = finding.evidence_summary or {}
+        if not isinstance(existing, dict):
+            existing = {"previous_evidence_summary": str(existing)}
+
+        updated = dict(existing)
+        history = updated.get("verification_history", [])
+        if not isinstance(history, list):
+            history = []
+
+        history = [*history, record]
+        updated["verification_history"] = history
+        updated["latest_verification"] = record
+        finding.evidence_summary = updated
+
+    def _verify_registry(
+        self,
+        finding: Finding,
+        verification_id: str,
+    ) -> dict[str, Any]:
+        nct_id = (finding.nct_id or "").strip().upper()
+
+        if not NCT_PATTERN.fullmatch(nct_id):
+            return {
+                "attempted": False,
+                "status": "not_applicable",
+                "reason": "Finding does not contain a valid NCT identifier.",
+            }
+
+        retrieved_at = self._now()
+
+        try:
+            record = fetch_trial_by_nct(nct_id)
+            upsert_trials(self.db, [record])
+
+            metadata = (
+                record.get("raw_record", {}).get("_mosaic_metadata", {})
+            )
+            results_status_known = bool(
+                metadata.get("results_status_known", False)
+            )
+            observed_results_posted = metadata.get(
+                "results_posted_observed"
+            )
+
+            self._save_evidence(
+                finding=finding,
+                source_type="clinicaltrials_registry_verification",
+                source_id=nct_id,
+                source_url=record.get("source_url", ""),
+                excerpt=(
+                    f"Registry status: {record.get('overall_status', 'UNKNOWN')}. "
+                    f"Results-posted field observed: {results_status_known}. "
+                    f"Results-posted value: {observed_results_posted}."
+                ),
+                metadata={
+                    "verification_id": verification_id,
+                    "registry": "ClinicalTrials.gov",
+                    "nct_id": nct_id,
+                    "retrieved_at": retrieved_at.isoformat(),
+                    "registry_updated_at": record.get("source_updated_at", ""),
+                    "overall_status": record.get("overall_status", "UNKNOWN"),
+                    "results_status_known": results_status_known,
+                    "results_posted_observed": observed_results_posted,
+                    "title": record.get("title", ""),
+                    "source_url": record.get("source_url", ""),
+                    "interpretation": (
+                        "The registry results indicator was observed."
+                        if results_status_known
+                        else (
+                            "The registry response did not contain the "
+                            "results indicator; its status is unknown."
+                        )
+                    ),
+                },
+                observed_at=retrieved_at,
+            )
+
+            return {
+                "attempted": True,
+                "status": "retrieved",
+                "nct_id": nct_id,
+                "retrieved_at": retrieved_at.isoformat(),
+                "registry_updated_at": record.get("source_updated_at", ""),
+                "overall_status": record.get("overall_status", "UNKNOWN"),
+                "results_status_known": results_status_known,
+                "results_posted_observed": observed_results_posted,
+                "source_url": record.get("source_url", ""),
+            }
+
+        except Exception as exc:
+            logger.exception("Registry verification failed for %s", nct_id)
+
+            self._save_evidence(
+                finding=finding,
+                source_type="clinicaltrials_registry_verification_error",
+                source_id=nct_id,
+                source_url=f"https://clinicaltrials.gov/study/{nct_id}",
+                excerpt=f"Registry retrieval failed: {type(exc).__name__}",
+                metadata={
+                    "verification_id": verification_id,
+                    "nct_id": nct_id,
+                    "retrieved_at": retrieved_at.isoformat(),
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc)[:1000],
+                    "verification_status": "failed",
+                },
+                observed_at=retrieved_at,
+            )
+
+            return {
+                "attempted": True,
+                "status": "failed",
+                "nct_id": nct_id,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:1000],
+            }
+
+    def _verify_publications(
+        self,
+        finding: Finding,
+        trial: Trial,
+        verification_id: str,
+        max_records_per_query: int,
+    ) -> dict[str, Any]:
+        queries = self._build_pubmed_queries(trial)
+
+        if not queries:
+            return {
+                "status": "not_attempted",
+                "reason": "No usable trial metadata was available to build searches.",
+                "query_runs": [],
+                "publications_found": 0,
+            }
+
+        search_started_at = self._now()
+
+        try:
+            search_result = fetch_pubmed_queries(
+                queries,
+                max_records_per_query=max_records_per_query,
+            )
+
+            # fetch_pubmed_queries returns normalized dictionaries, not ORM
+            # Publication objects. Keep dictionary access consistent below.
+            publications = search_result.get("publications", [])
+            if not isinstance(publications, list):
+                raise TypeError(
+                    "PubMed search result 'publications' must be a list."
+                )
+
+            normalized_publications: list[dict[str, Any]] = []
+            for item in publications:
+                if isinstance(item, dict):
+                    normalized_publications.append(item)
+                else:
+                    raise TypeError(
+                        "Expected each PubMed publication to be a dictionary; "
+                        f"received {type(item).__name__}."
+                    )
+
+            if normalized_publications:
+                upsert_publications(self.db, normalized_publications)
+
+            matching_result = PublicationMatcher(self.db).match_all()
+            query_runs = search_result.get("query_runs", [])
+
+            for index, query_run in enumerate(query_runs, start=1):
+                query = query_run.get("query", "")
+                query_retrieved_at = query_run.get("retrieved_at")
+
+                self._save_evidence(
+                    finding=finding,
+                    source_type="pubmed_search",
+                    source_id=f"{verification_id}:query:{index}",
+                    source_url="https://pubmed.ncbi.nlm.nih.gov/",
+                    excerpt=(
+                        f"PubMed query returned "
+                        f"{query_run.get('fetched_record_count', 0)} "
+                        f"fetched records."
+                    ),
+                    metadata={
+                        "verification_id": verification_id,
+                        "query": query,
+                        "retrieved_at": query_retrieved_at,
+                        "reported_result_count": query_run.get(
+                            "reported_result_count", 0
+                        ),
+                        "returned_pmid_count": query_run.get(
+                            "returned_pmid_count", 0
+                        ),
+                        "fetched_record_count": query_run.get(
+                            "fetched_record_count", 0
+                        ),
+                        "pmids": query_run.get("pmids", []),
+                        "source": "PubMed E-utilities",
+                    },
+                    observed_at=search_started_at,
+                )
+
+            linked_rows = (
+                self.db.query(TrialPublication)
+                .filter(TrialPublication.nct_id == trial.nct_id)
+                .all()
+            )
+
+            linked_pmids = {
+                str(row.pmid): {
+                    "match_method": row.match_method,
+                    "match_confidence": row.match_confidence,
+                    "verified": row.verified,
+                }
+                for row in linked_rows
+            }
+
+            publication_map = {
+                str(publication.get("pmid")): publication
+                for publication in normalized_publications
+                if publication.get("pmid")
+            }
+
+            newly_fetched_linked_pmids = 0
+
+            for pmid, publication in publication_map.items():
+                match = linked_pmids.get(pmid)
+                if match is not None:
+                    newly_fetched_linked_pmids += 1
+
+                raw_record = publication.get("raw_record") or {}
+                if not isinstance(raw_record, dict):
+                    raw_record = {}
+
+                self._save_evidence(
+                    finding=finding,
+                    source_type="pubmed_publication_candidate",
+                    source_id=pmid,
+                    source_url=publication.get("source_url", ""),
+                    excerpt=(
+                        f"Title: {publication.get('title', '')}\n"
+                        f"Abstract: {str(publication.get('abstract', '') or '')[:3000]}"
+                    ),
+                    metadata={
+                        "verification_id": verification_id,
+                        "pmid": pmid,
+                        "doi": publication.get("doi", ""),
+                        "publication_date": publication.get(
+                            "publication_date", ""
+                        ),
+                        "journal": publication.get("journal", ""),
+                        "authors": publication.get("authors", []),
+                        "trial_ids_mentioned": publication.get(
+                            "trial_ids_mentioned", []
+                        ),
+                        "matched_to_current_trial": match is not None,
+                        "match_method": (
+                            match.get("match_method") if match else None
+                        ),
+                        "match_confidence": (
+                            match.get("match_confidence") if match else None
+                        ),
+                        "match_verified": (
+                            match.get("verified") if match else False
+                        ),
+                        "search_provenance": raw_record.get(
+                            "_mosaic_search_provenance", {}
+                        ),
+                    },
+                    observed_at=search_started_at,
+                )
+
+            return {
+                "status": "completed",
+                "queries_executed": queries,
+                "query_runs": query_runs,
+                "publications_found": len(normalized_publications),
+                "linked_publications": newly_fetched_linked_pmids,
+                "previously_linked_publications_total": len(linked_pmids),
+                "matching_result": matching_result,
+                "search_started_at": search_started_at.isoformat(),
+                "search_completed_at": search_result.get(
+                    "search_completed_at"
+                ),
+                "interpretation": (
+                    "Search results are limited to the queries and retrieval "
+                    "limits recorded here. No result is not proof that no "
+                    "publication exists."
+                ),
+            }
+
+        except Exception as exc:
+            logger.exception(
+                "PubMed verification failed for finding %s",
+                finding.id,
+            )
+
+            self._save_evidence(
+                finding=finding,
+                source_type="pubmed_verification_error",
+                source_id=trial.nct_id,
+                source_url="https://pubmed.ncbi.nlm.nih.gov/",
+                excerpt=f"PubMed verification failed: {type(exc).__name__}",
+                metadata={
+                    "verification_id": verification_id,
+                    "queries_attempted": queries,
+                    "error_type": type(exc).__name__,
+                    "error_message": str(exc)[:1000],
+                    "verification_status": "failed",
+                },
+                observed_at=search_started_at,
+            )
+
+            return {
+                "status": "failed",
+                "queries_attempted": queries,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:1000],
+            }
+
+    def verify_investigation(
+        self,
+        investigation_id: str,
+        max_records_per_query: int = DEFAULT_MAX_RECORDS_PER_QUERY,
+    ) -> dict[str, Any]:
+        """Verify all NCT-linked findings in one investigation."""
+        try:
+            parsed_id = uuid.UUID(str(investigation_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError(
+                "Invalid investigation ID. Expected a valid UUID."
+            ) from exc
+
+        investigation = self.db.get(Investigation, parsed_id)
+        if investigation is None:
+            raise LookupError("Investigation not found.")
+
+        findings = (
+            self.db.query(Finding)
+            .filter(Finding.investigation_id == parsed_id)
+            .order_by(Finding.created_at.asc())
+            .all()
+        )
+
+        if not findings:
+            return {
+                "investigation_id": str(parsed_id),
+                "findings_examined": 0,
+                "findings_verified": 0,
+                "findings_partially_verified": 0,
+                "findings_incomplete_or_skipped": 0,
+                "results": [],
+                "message": "No findings were available for verification.",
+            }
+
+        if not 1 <= max_records_per_query <= 500:
+            raise ValueError(
+                "max_records_per_query must be between 1 and 500."
+            )
+
+        results: list[dict[str, Any]] = []
+
+        for finding in findings:
+            verification_id = str(uuid.uuid4())
+            started_at = self._iso_now()
+
+            result: dict[str, Any] = {
+                "finding_id": str(finding.id),
+                "title": finding.title,
+                "nct_id": finding.nct_id,
+                "verification_id": verification_id,
+                "started_at": started_at,
+                "review_status_preserved": finding.review_status,
+            }
+
+            if not finding.nct_id:
+                result["status"] = "skipped"
+                result["reason"] = "Finding has no NCT identifier."
+                result["registry"] = {"status": "not_applicable"}
+                result["pubmed"] = {"status": "not_attempted"}
+            else:
+                registry_result = self._verify_registry(
+                    finding,
+                    verification_id,
+                )
+                result["registry"] = registry_result
+
+                trial = self._get_trial(finding.nct_id)
+
+                if trial is None:
+                    result["pubmed"] = {
+                        "status": "not_attempted",
+                        "reason": (
+                            "No local trial record was available after "
+                            "registry retrieval."
+                        ),
+                    }
+                else:
+                    result["pubmed"] = self._verify_publications(
+                        finding=finding,
+                        trial=trial,
+                        verification_id=verification_id,
+                        max_records_per_query=max_records_per_query,
+                    )
+
+                registry_success = (
+                    registry_result.get("status") == "retrieved"
+                )
+                pubmed_success = (
+                    result["pubmed"].get("status") == "completed"
+                )
+
+                if registry_success and pubmed_success:
+                    result["status"] = "completed"
+                elif registry_success or pubmed_success:
+                    result["status"] = "partial"
+                else:
+                    result["status"] = "incomplete"
+
+            result["completed_at"] = self._iso_now()
+
+            self._append_verification_history(finding, result)
+
+            self.db.add(
+                AuditLog(
+                    action="finding_evidence_verified",
+                    entity_type="finding",
+                    entity_id=str(finding.id),
+                    actor="system",
+                    details={
+                        "verification_id": verification_id,
+                        "verification_version": self.VERSION,
+                        "verification_status": result.get("status"),
+                        "registry_status": result.get(
+                            "registry", {}
+                        ).get("status"),
+                        "pubmed_status": result.get(
+                            "pubmed", {}
+                        ).get("status"),
+                        "review_status_preserved": finding.review_status,
+                    },
+                )
+            )
+
+            results.append(result)
+
+            try:
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                logger.exception(
+                    "Failed to persist verification for finding %s",
+                    finding.id,
+                )
+                raise
+
+        completed = sum(
+            item.get("status") == "completed"
+            for item in results
+        )
+        partial = sum(
+            item.get("status") == "partial"
+            for item in results
+        )
+        incomplete = len(results) - completed - partial
+
+        return {
+            "investigation_id": str(parsed_id),
+            "verification_version": self.VERSION,
+            "findings_examined": len(results),
+            "findings_verified": completed,
+            "findings_partially_verified": partial,
+            "findings_incomplete_or_skipped": incomplete,
+            "results": results,
+            "message": (
+                "Evidence verification finished. Registry and publication "
+                "verification statuses are reported separately. Verification "
+                "observations were stored separately from human review and "
+                "reassessment history. Findings have not been automatically "
+                "confirmed."
+            ),
+        }
+
+
+========== services\reassessment_service.py ==========
+
+
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from database.models import AuditLog, Finding, Investigation
+from intelligence.confidence_scorer import ConfidenceScorer
+from intelligence.evidence_analyzer import EvidenceAnalyzer
+
+logger = logging.getLogger(__name__)
+
+
+class ReassessmentService:
+    """
+    Reassesses historical findings using the current evidence-quality
+    scorer and evidence analyzer.
+
+    Original confidence values and human review decisions are preserved.
+    Reassessment results are stored separately in evidence_summary.
+    """
+
+    VERSION = "1.0"
+
+    def __init__(self, db: Session):
+        self.db = db
+        self.scorer = ConfidenceScorer()
+        self.analyzer = EvidenceAnalyzer()
+
+    def reassess_investigation(
+        self,
+        investigation_id: str,
+    ) -> dict[str, Any]:
+
+        try:
+            parsed_id = uuid.UUID(str(investigation_id))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError(
+                "Invalid investigation ID. Expected a valid UUID."
+            ) from exc
+
+        investigation = self.db.get(Investigation, parsed_id)
+
+        if investigation is None:
+            raise LookupError("Investigation not found.")
+
+        findings = (
+            self.db.query(Finding)
+            .filter(Finding.investigation_id == parsed_id)
+            .order_by(Finding.created_at.asc())
+            .all()
+        )
+
+        if not findings:
+            return {
+                "investigation_id": str(parsed_id),
+                "findings_reassessed": 0,
+                "results": [],
+                "message": "No findings were available for reassessment.",
+            }
+
+        results = []
+        reassessed_at = datetime.now(timezone.utc).isoformat()
+
+        try:
+            for finding in findings:
+                original_evidence = finding.evidence_summary or {}
+
+                if not isinstance(original_evidence, dict):
+                    original_evidence = {}
+
+                raw_evidence = dict(original_evidence)
+
+                raw_evidence.pop("reassessment_history", None)
+                raw_evidence.pop("latest_reassessment", None)
+
+                scorer_input = {
+                    "source_url": finding.source_url,
+                    "category": finding.category,
+                    "title": finding.title,
+                    "explanation": finding.explanation,
+                    "nct_id": finding.nct_id,
+                    "review_status": finding.review_status,
+                    "evidence": raw_evidence,
+                }
+
+                assessment = self.scorer.score(scorer_input)
+                evidence_analysis = self.analyzer.analyze(
+                    scorer_input
+                )
+
+                reassessment_id = str(uuid.uuid4())
+
+                previous_reassessments = original_evidence.get(
+                    "reassessment_history", []
+                )
+
+                if not isinstance(previous_reassessments, list):
+                    previous_reassessments = []
+
+                previous_confidence = finding.confidence
+
+                record = {
+                    "reassessment_id": reassessment_id,
+                    "version": self.VERSION,
+                    "reassessed_at": reassessed_at,
+                    "previous_stored_confidence": previous_confidence,
+                    "evidence_quality_score": assessment.score,
+                    "evidence_quality_band": assessment.band,
+                    "confidence_type": "evidence_quality_heuristic",
+                    "confidence_rationale": assessment.rationale,
+                    "requires_human_review": True,
+                    "evidence_analysis": evidence_analysis,
+                    "review_status_at_reassessment": finding.review_status,
+                }
+
+                updated_evidence = dict(original_evidence)
+
+                updated_evidence["reassessment_history"] = [
+                    *previous_reassessments,
+                    record,
+                ]
+
+                updated_evidence["latest_reassessment"] = record
+
+                finding.evidence_summary = updated_evidence
+
+                audit_log = AuditLog(
+                    action="finding_reassessed",
+                    entity_type="finding",
+                    entity_id=str(finding.id),
+                    actor="system",
+                    details={
+                        "reassessment_id": reassessment_id,
+                        "version": self.VERSION,
+                        "previous_stored_confidence": previous_confidence,
+                        "new_evidence_quality_score": assessment.score,
+                        "new_evidence_quality_band": assessment.band,
+                        "review_status_preserved": finding.review_status,
+                    },
+                )
+
+                self.db.add(audit_log)
+
+                results.append({
+                    "finding_id": str(finding.id),
+                    "title": finding.title,
+                    "previous_stored_confidence": previous_confidence,
+                    "evidence_quality_score": assessment.score,
+                    "evidence_quality_band": assessment.band,
+                    "missing_fields": evidence_analysis["missing_fields"],
+                    "warning_count": len(evidence_analysis["warnings"]),
+                    "review_status": finding.review_status,
+                })
+
+            self.db.commit()
+
+            logger.info(
+                "Reassessed %s findings for investigation %s",
+                len(results),
+                parsed_id,
+            )
+
+            return {
+                "investigation_id": str(parsed_id),
+                "reassessment_version": self.VERSION,
+                "reassessed_at": reassessed_at,
+                "findings_reassessed": len(results),
+                "results": results,
+                "message": (
+                    "Historical findings reassessed successfully. "
+                    "Original confidence values and review decisions "
+                    "were preserved."
+                ),
+            }
+
+        except Exception:
+            self.db.rollback()
+            logger.exception(
+                "Historical reassessment failed for %s",
+                parsed_id,
+            )
+            raise
+
+
+========== intelligence\confidence_scorer.py ==========
+
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ConfidenceAssessment:
+    score: float
+    band: str
+    requires_human_review: bool
+    rationale: list[str]
+
+
+class ConfidenceScorer:
+    """
+    Calculates an explainable evidence-quality score.
+
+    The score measures the completeness of recorded supporting evidence.
+    It is not a probability of misconduct or a statistically calibrated
+    confidence estimate.
+    """
+
+    WEIGHTS = {
+        "source_reference": 0.10,
+        "structured_evidence": 0.15,
+        "registry_status": 0.20,
+        "publication_check": 0.15,
+        "publication_coverage": 0.10,
+        "alternative_identifiers": 0.15,
+        "source_verification": 0.15,
+    }
+
+    def score(self, finding: Any) -> ConfidenceAssessment:
+        evidence = self._get(finding, "evidence")
+
+        if evidence is None:
+            evidence = self._get(finding, "evidence_summary", {})
+
+        if not isinstance(evidence, dict):
+            evidence = {}
+
+        score = 0.0
+        rationale: list[str] = []
+
+        source_url = self._get(finding, "source_url", "")
+
+        if isinstance(source_url, str) and source_url.strip():
+            score += self.WEIGHTS["source_reference"]
+            rationale.append(
+                "A source reference URL is attached. Its accessibility "
+                "and accuracy have not been independently verified."
+            )
+        else:
+            rationale.append("No source reference URL is attached.")
+
+        if evidence:
+            score += self.WEIGHTS["structured_evidence"]
+            rationale.append(
+                "A structured evidence payload is available."
+            )
+        else:
+            rationale.append(
+                "No structured evidence payload is available."
+            )
+
+        if (
+            "results_posted" in evidence
+            and evidence["results_posted"] is not None
+        ):
+            score += self.WEIGHTS["registry_status"]
+            rationale.append(
+                f"Registry results status is recorded as "
+                f"{evidence['results_posted']}."
+            )
+        else:
+            rationale.append(
+                "Registry results status has not been established "
+                "in the evidence."
+            )
+
+        if (
+            "pubmed_nct_identifier_match" in evidence
+            and evidence["pubmed_nct_identifier_match"] is not None
+        ):
+            score += self.WEIGHTS["publication_check"]
+            rationale.append(
+                "A PubMed NCT identifier matching check is recorded."
+            )
+        else:
+            rationale.append(
+                "A PubMed NCT identifier matching check is not recorded."
+            )
+
+        publications_examined = evidence.get("publications_examined")
+
+        if (
+            isinstance(publications_examined, (int, float))
+            and not isinstance(publications_examined, bool)
+            and publications_examined > 0
+        ):
+            score += self.WEIGHTS["publication_coverage"]
+            rationale.append(
+                f"The investigation examined {publications_examined} "
+                "publication record(s). This does not establish "
+                "exhaustive publication coverage."
+            )
+        else:
+            rationale.append(
+                "No positive publication search coverage count "
+                "is available."
+            )
+
+        if evidence.get("alternative_identifiers_checked") is True:
+            score += self.WEIGHTS["alternative_identifiers"]
+            rationale.append(
+                "Alternative trial identifiers were explicitly checked."
+            )
+        else:
+            rationale.append(
+                "Alternative trial identifiers have not been confirmed "
+                "as checked."
+            )
+
+        if evidence.get("source_verified") is True:
+            score += self.WEIGHTS["source_verification"]
+            rationale.append(
+                "The source is explicitly marked as independently verified."
+            )
+        else:
+            rationale.append(
+                "Independent source verification has not been recorded."
+            )
+
+        score = round(min(1.0, max(0.0, score)), 4)
+
+        if score >= 0.80:
+            band = "high"
+        elif score >= 0.55:
+            band = "moderate"
+        else:
+            band = "low"
+
+        rationale.append(
+            f"Evidence-quality score: {score:.2f} ({band}). "
+            "This is an explainable heuristic based on recorded evidence "
+            "fields, not a validated statistical model."
+        )
+
+        return ConfidenceAssessment(
+            score=score,
+            band=band,
+            requires_human_review=True,
+            rationale=rationale,
+        )
+
+    @staticmethod
+    def _get(
+        obj: Any,
+        key: str,
+        default: Any = None,
+    ) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+
+        return getattr(obj, key, default)
+
+
+========== intelligence\evidence_analyzer.py ==========
+
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+
+class EvidenceAnalyzer:
+    """
+    Evaluates evidence completeness, source coverage and verification status.
+
+    Missing information is kept separate from explicitly negative evidence.
+    Findings are research signals and always require human verification.
+    """
+
+    REQUIRED_FIELDS = (
+        "source_url",
+        "category",
+        "title",
+        "explanation",
+    )
+
+    def analyze(self, finding: Any) -> dict[str, Any]:
+        get = lambda key, default=None: self._get(finding, key, default)
+
+        evidence = get("evidence")
+
+        if evidence is None:
+            evidence = get("evidence_summary", {})
+
+        if not isinstance(evidence, dict):
+            evidence = {}
+
+        missing_fields = []
+        warnings = []
+        checks = {}
+
+        for field in self.REQUIRED_FIELDS:
+            value = get(field, "")
+
+            if value is None or value == "" or value == {}:
+                missing_fields.append(field)
+
+        source_url = get("source_url", "")
+
+        if source_url:
+            checks["source_reference"] = "provided"
+        else:
+            checks["source_reference"] = "missing"
+            warnings.append("No source reference URL was supplied.")
+
+        if evidence:
+            checks["structured_evidence"] = "available"
+        else:
+            checks["structured_evidence"] = "missing"
+            warnings.append("No structured evidence payload was supplied.")
+
+        nct_id = get("nct_id")
+
+        if nct_id:
+            if re.fullmatch(r"NCT\d{8}", str(nct_id).upper()):
+                checks["nct_identifier"] = "valid_format"
+            else:
+                checks["nct_identifier"] = "invalid_format"
+                missing_fields.append("valid_nct_id_format")
+                warnings.append("The supplied NCT identifier has an invalid format.")
+        else:
+            checks["nct_identifier"] = "not_supplied"
+
+        registry_status = evidence.get("results_posted")
+
+        if registry_status is True:
+            checks["registry_results"] = "posted"
+        elif registry_status is False:
+            checks["registry_results"] = "not_posted"
+            warnings.append(
+                "The supplied registry evidence records results as not posted. "
+                "Verify the original registry record and applicable reporting status."
+            )
+        else:
+            checks["registry_results"] = "unknown"
+            warnings.append("Registry results status has not been established.")
+
+        publication_match = evidence.get("pubmed_nct_identifier_match")
+
+        if publication_match is True:
+            checks["publication_match"] = "matched"
+        elif publication_match is False:
+            checks["publication_match"] = "no_match_in_supplied_dataset"
+            warnings.append(
+                "No explicit NCT identifier match was recorded in the supplied "
+                "publication dataset. This does not establish that no publication exists."
+            )
+        else:
+            checks["publication_match"] = "unknown"
+            warnings.append("Publication matching status has not been established.")
+
+        publication_count = evidence.get("publications_examined")
+
+        if (
+            isinstance(publication_count, (int, float))
+            and not isinstance(publication_count, bool)
+            and publication_count >= 0
+        ):
+            checks["publication_coverage"] = {
+                "status": "recorded",
+                "records_examined": publication_count,
+                "exhaustive": False,
+            }
+        else:
+            checks["publication_coverage"] = {
+                "status": "unknown",
+                "records_examined": None,
+                "exhaustive": False,
+            }
+            warnings.append("Publication search coverage is unknown.")
+
+        alternative_identifiers = evidence.get(
+            "alternative_identifiers_checked"
+        )
+
+        if alternative_identifiers is True:
+            checks["alternative_identifiers"] = "checked"
+        elif alternative_identifiers is False:
+            checks["alternative_identifiers"] = "not_checked"
+            warnings.append("Alternative trial identifiers were not checked.")
+        else:
+            checks["alternative_identifiers"] = "unknown"
+            warnings.append(
+                "Alternative identifier search has not been documented."
+            )
+
+        source_verified = evidence.get("source_verified")
+
+        if source_verified is True:
+            checks["source_verification"] = "verified"
+        elif source_verified is False:
+            checks["source_verification"] = "not_verified"
+            warnings.append("The source has not been independently verified.")
+        else:
+            checks["source_verification"] = "unknown"
+            warnings.append(
+                "Independent source verification has not been recorded."
+            )
+
+        review_status = get("review_status", "pending")
+
+        if review_status == "confirmed":
+            checks["human_review"] = "confirmed"
+        elif review_status == "rejected":
+            checks["human_review"] = "rejected"
+        elif review_status == "needs_more_evidence":
+            checks["human_review"] = "needs_more_evidence"
+        else:
+            checks["human_review"] = "pending"
+
+        if review_status != "confirmed":
+            warnings.append(
+                "This signal has not been confirmed by a human reviewer."
+            )
+
+        unique_missing_fields = list(dict.fromkeys(missing_fields))
+
+        return {
+            "complete": not unique_missing_fields,
+            "missing_fields": unique_missing_fields,
+            "warnings": warnings,
+            "checks": checks,
+            "evidence": evidence,
+            "source_url": source_url,
+            "review_status": review_status,
+            "human_verification_required": True,
+            "interpretation": (
+                "Evidence completeness does not establish misconduct or "
+                "the absence of published results. Verify original sources "
+                "and search coverage before drawing conclusions."
+            ),
+        }
+
+    def compare_registry_and_publication(
+        self,
+        registry_data: dict[str, Any],
+        publication_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Compare available registry and publication fields.
+
+        Differences are reported without interpreting them as misconduct.
+        """
+
+        fields = (
+            "title",
+            "completion_date",
+            "primary_outcomes",
+            "adverse_events",
+        )
+
+        differences = {}
+
+        for field in fields:
+            registry_value = registry_data.get(field)
+            publication_value = publication_data.get(field)
+
+            if (
+                registry_value is not None
+                and publication_value is not None
+                and registry_value != publication_value
+            ):
+                differences[field] = {
+                    "registry": registry_value,
+                    "publication": publication_value,
+                }
+
+        return {
+            "differences": differences,
+            "difference_count": len(differences),
+            "interpretation": (
+                "Differences require contextual review. They may reflect "
+                "different reporting scope, dates, definitions, amendments "
+                "or incomplete source coverage."
+            ),
+            "human_verification_required": True,
+        }
+
+    @staticmethod
+    def _get(
+        obj: Any,
+        key: str,
+        default: Any = None,
+    ) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+
+        return getattr(obj, key, default)
+
+
+========== intelligence\report_generator.py ==========
+
+from __future__ import annotations
+
+import json
+from collections import Counter, defaultdict
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+
+class ReportGenerator:
+    """Build complete Markdown and JSON investigation reports."""
+
+    REPORT_VERSION = "4.0"
+
+    DISCLAIMER = (
+        "MOSAIC findings are research-integrity signals, not determinations of "
+        "misconduct. Evidence-quality scores are heuristic assessments of "
+        "available evidence and are not probabilities of misconduct. Search "
+        "results are limited by the sources, queries, dates and retrieval limits "
+        "recorded in this report. Verify original sources and obtain qualified "
+        "human review before drawing conclusions."
+    )
+
+    @staticmethod
+    def _get(obj: Any, key: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    @classmethod
+    def _json_safe(cls, value: Any) -> Any:
+        """Convert SQLAlchemy values and nested data into JSON-safe values."""
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return value
+        if isinstance(value, (datetime, date)):
+            return value.isoformat()
+        if isinstance(value, (UUID,)):
+            return str(value)
+        if isinstance(value, dict):
+            return {
+                str(key): cls._json_safe(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple, set)):
+            return [cls._json_safe(item) for item in value]
+        if hasattr(value, "value"):
+            return cls._json_safe(value.value)
+        return str(value)
+
+    @staticmethod
+    def _as_dict(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _as_list(value: Any) -> list[Any]:
+        return value if isinstance(value, list) else []
+
+    @classmethod
+    def _record_dict(cls, record: Any, fields: tuple[str, ...]) -> dict[str, Any]:
+        result = {}
+        for field in fields:
+            value = cls._get(record, field)
+            if value is not None:
+                result[field] = cls._json_safe(value)
+        return result
+
+    @staticmethod
+    def _finding_id(record: Any) -> str:
+        value = ReportGenerator._get(record, "finding_id", "")
+        return str(value) if value is not None else ""
+
+    @staticmethod
+    def _audit_finding_id(record: Any) -> str:
+        value = ReportGenerator._get(record, "entity_id", "")
+        return str(value) if value is not None else ""
+
+    @classmethod
+    def _confidence_assessment(cls, evidence_summary: dict[str, Any],
+                               stored_confidence: Any) -> dict[str, Any]:
+        latest = cls._as_dict(evidence_summary.get("latest_reassessment"))
+        history = cls._as_list(evidence_summary.get("reassessment_history"))
+        if not latest and history:
+            latest = cls._as_dict(history[-1])
+
+        if latest:
+            return {
+                "score": latest.get("evidence_quality_score", stored_confidence),
+                "band": latest.get("evidence_quality_band", "unknown"),
+                "assessment_type": latest.get(
+                    "confidence_type", "evidence_quality_heuristic"
+                ),
+                "requires_human_review": latest.get(
+                    "requires_human_review", True
+                ),
+                "rationale": latest.get("confidence_rationale", []),
+                "previous_stored_confidence": latest.get(
+                    "previous_stored_confidence"
+                ),
+                "reassessment_version": latest.get("version"),
+                "reassessed_at": latest.get("reassessed_at"),
+                "evidence_analysis": latest.get("evidence_analysis", {}),
+            }
+
+        return {
+            "score": stored_confidence,
+            "band": "unknown",
+            "assessment_type": "legacy_or_unspecified",
+            "requires_human_review": True,
+            "rationale": [
+                "No historical evidence-quality reassessment was recorded."
+            ],
+            "previous_stored_confidence": None,
+            "reassessment_version": None,
+            "reassessed_at": None,
+            "evidence_analysis": {},
+        }
+
+    def build_report(
+        self,
+        investigation: Any,
+        findings: list[Any],
+        reviews: list[Any] | None = None,
+        audit_logs: list[Any] | None = None,
+        evidence_records: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        reviews = reviews or []
+        audit_logs = audit_logs or []
+        evidence_records = evidence_records or []
+
+        reviews_by_finding: dict[str, list[Any]] = defaultdict(list)
+        audits_by_finding: dict[str, list[Any]] = defaultdict(list)
+        evidence_by_finding: dict[str, list[Any]] = defaultdict(list)
+
+        for review in reviews:
+            reviews_by_finding[self._finding_id(review)].append(review)
+        for audit in audit_logs:
+            audits_by_finding[self._audit_finding_id(audit)].append(audit)
+        for evidence in evidence_records:
+            evidence_by_finding[self._finding_id(evidence)].append(evidence)
+
+        agent_counts = Counter(
+            str(self._get(item, "agent_name",
+                          self._get(item, "agent", "Unknown")))
+            for item in findings
+        )
+        review_counts = Counter(
+            str(self._get(item, "review_status", "pending"))
+            for item in findings
+        )
+
+        investigation_data = {
+            "id": str(self._get(investigation, "id", "")),
+            "query": self._get(investigation, "query", ""),
+            "status": self._get(investigation, "status", ""),
+            "summary": self._get(investigation, "summary", ""),
+            "records_examined": self._get(investigation, "records_examined"),
+            "created_at": self._json_safe(
+                self._get(investigation, "created_at")
+            ),
+            "completed_at": self._json_safe(
+                self._get(investigation, "completed_at")
+            ),
+        }
+        investigation_data = {
+            key: value for key, value in investigation_data.items()
+            if value is not None
+        }
+
+        report_findings: list[dict[str, Any]] = []
+
+        for finding in findings:
+            finding_id = str(self._get(finding, "id", ""))
+            evidence_summary = self._as_dict(
+                self._get(finding, "evidence_summary", {})
+            )
+            reassessment_history = self._as_list(
+                evidence_summary.get("reassessment_history")
+            )
+            verification_history = self._as_list(
+                evidence_summary.get("verification_history")
+            )
+
+            evidence_analysis = {}
+            latest_reassessment = self._as_dict(
+                evidence_summary.get("latest_reassessment")
+            )
+            if latest_reassessment:
+                evidence_analysis = self._as_dict(
+                    latest_reassessment.get("evidence_analysis")
+                )
+
+            evidence_rows = sorted(
+                evidence_by_finding.get(finding_id, []),
+                key=lambda item: str(self._get(item, "observed_at", "")),
+            )
+            review_rows = sorted(
+                reviews_by_finding.get(finding_id, []),
+                key=lambda item: str(self._get(item, "created_at", "")),
+            )
+            audit_rows = sorted(
+                audits_by_finding.get(finding_id, []),
+                key=lambda item: str(self._get(item, "created_at", "")),
+            )
+
+            evidence_data = []
+            for row in evidence_rows:
+                evidence_data.append(self._record_dict(
+                    row,
+                    (
+                        "id", "source_type", "source_id", "source_url",
+                        "excerpt", "metadata_json", "observed_at",
+                    ),
+                ))
+
+            review_data = [
+                self._record_dict(
+                    row, ("id", "reviewer", "decision", "notes", "created_at")
+                )
+                for row in review_rows
+            ]
+            audit_data = [
+                self._record_dict(
+                    row,
+                    ("id", "action", "entity_type", "entity_id", "actor",
+                     "details", "created_at"),
+                )
+                for row in audit_rows
+            ]
+
+            confidence = self._confidence_assessment(
+                evidence_summary,
+                self._get(finding, "confidence", 0.0),
+            )
+
+            report_findings.append({
+                "id": finding_id,
+                "agent": self._get(
+                    finding, "agent_name", self._get(finding, "agent", "")
+                ),
+                "category": self._get(finding, "category", ""),
+                "severity": self._get(finding, "severity", ""),
+                "title": self._get(finding, "title", ""),
+                "explanation": self._get(finding, "explanation", ""),
+                "nct_id": self._get(finding, "nct_id"),
+                "source_url": self._get(finding, "source_url", ""),
+                "review_status": self._get(finding, "review_status", "pending"),
+                "confidence_assessment": confidence,
+                "evidence_analysis": evidence_analysis,
+                "structured_evidence": evidence_summary,
+                "reassessment_history": reassessment_history,
+                "verification_history": verification_history,
+                "evidence_records": evidence_data,
+                "review_history": review_data,
+                "audit_history": audit_data,
+                "evidence_record_count": len(evidence_data),
+            })
+
+        report = {
+            "report_version": self.REPORT_VERSION,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "investigation": investigation_data,
+            "finding_count": len(report_findings),
+            "findings_by_agent": dict(agent_counts),
+            "review_summary": dict(review_counts),
+            "review_record_count": len(reviews),
+            "audit_record_count": len(audit_logs),
+            "evidence_record_count": len(evidence_records),
+            "findings": report_findings,
+            "disclaimer": self.DISCLAIMER,
+        }
+        return self._json_safe(report)
+
+    @staticmethod
+    def _format_value(value: Any) -> str:
+        if value is None:
+            return "Not recorded"
+        if isinstance(value, bool):
+            return "Yes" if value else "No"
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+        return str(value)
+
+    @classmethod
+    def _append_json_block(
+        cls, lines: list[str], heading: str, value: Any
+    ) -> None:
+        lines.extend([
+            f"#### {heading}",
+            "",
+            "```json",
+            json.dumps(value, ensure_ascii=False, indent=2, default=str),
+            "```",
+            "",
+        ])
+
+    def to_markdown(self, report: dict[str, Any]) -> str:
+        investigation = report.get("investigation", {})
+        review_summary = report.get("review_summary", {})
+
+        lines = [
+            "# MOSAIC Investigation Report",
+            "",
+            f"- Report version: {report.get('report_version', self.REPORT_VERSION)}",
+            f"- Investigation: `{investigation.get('id', '')}`",
+            f"- Query: {investigation.get('query', '')}",
+            f"- Status: {investigation.get('status', 'Not recorded')}",
+            f"- Generated: {report.get('generated_at', '')}",
+            f"- Findings: {report.get('finding_count', 0)}",
+        ]
+
+        for key in ("created_at", "completed_at", "records_examined"):
+            if key in investigation:
+                lines.append(f"- {key.replace('_', ' ').title()}: {investigation[key]}")
+
+        lines.extend([
+            "",
+            "## Investigation summary",
+            "",
+            investigation.get("summary") or "No investigation summary recorded.",
+            "",
+            "## Agent summary",
+            "",
+        ])
+        for agent, count in report.get("findings_by_agent", {}).items():
+            lines.append(f"- **{agent}:** {count}")
+
+        lines.extend(["", "## Human review summary", ""])
+        for status, count in review_summary.items():
+            lines.append(f"- **{status}:** {count}")
+        lines.extend([
+            "",
+            f"- Review records: {report.get('review_record_count', 0)}",
+            f"- Audit records: {report.get('audit_record_count', 0)}",
+            f"- Separate evidence records: {report.get('evidence_record_count', 0)}",
+            "",
+            "## Findings",
+            "",
+        ])
+
+        for item in report.get("findings", []):
+            confidence = item.get("confidence_assessment", {})
+            analysis = item.get("evidence_analysis", {})
+            lines.extend([
+                f"### {item.get('title', 'Untitled finding')}",
+                "",
+                f"- Finding ID: `{item.get('id', '')}`",
+                f"- Agent: {item.get('agent', '')}",
+                f"- Category: {item.get('category', '')}",
+                f"- Severity: {item.get('severity', '')}",
+                f"- Trial: {item.get('nct_id') or 'Not recorded'}",
+                f"- Review status: {item.get('review_status', 'pending')}",
+                f"- Source: {item.get('source_url') or 'Not recorded'}",
+                "",
+                "#### Evidence-quality assessment",
+                "",
+                f"- Score: {self._format_value(confidence.get('score'))}",
+                f"- Band: {confidence.get('band', 'unknown')}",
+                f"- Score type: {confidence.get('assessment_type', 'unknown')}",
+                f"- Human review required: {self._format_value(confidence.get('requires_human_review'))}",
+                f"- Previous stored score: {self._format_value(confidence.get('previous_stored_confidence'))}",
+                f"- Reassessment version: {self._format_value(confidence.get('reassessment_version'))}",
+                f"- Reassessed at: {self._format_value(confidence.get('reassessed_at'))}",
+                "",
+                "**Score rationale:**",
+                "",
+            ])
+
+            rationale = confidence.get("rationale") or []
+            if rationale:
+                lines.extend(f"- {entry}" for entry in rationale)
+            else:
+                lines.append("- No rationale recorded.")
+
+            lines.extend([
+                "",
+                "#### Evidence completeness analysis",
+                "",
+                f"- Structurally complete: {self._format_value(analysis.get('complete'))}",
+                f"- Missing fields: {self._format_value(analysis.get('missing_fields'))}",
+                f"- Human verification required: {self._format_value(analysis.get('human_verification_required'))}",
+                "",
+                "**Warnings:**",
+                "",
+            ])
+            warnings = analysis.get("warnings") or []
+            if warnings:
+                lines.extend(f"- {warning}" for warning in warnings)
+            else:
+                lines.append("- No evidence-analysis warnings recorded.")
+
+            lines.extend([
+                "",
+                "#### Finding explanation",
+                "",
+                item.get("explanation") or "No explanation recorded.",
+                "",
+                "#### Registry verification",
+                "",
+            ])
+
+            registry_records = [
+                record for record in item.get("evidence_records", [])
+                if str(record.get("source_type", "")).startswith(
+                    "clinicaltrials_registry_verification"
+                )
+            ]
+            if registry_records:
+                for record in registry_records:
+                    metadata = record.get("metadata_json") or {}
+                    lines.extend([
+                        f"- Observation: {record.get('observed_at', 'Not recorded')}",
+                        f"- NCT ID: {metadata.get('nct_id', record.get('source_id', ''))}",
+                        f"- Registry status: {metadata.get('overall_status', 'Not recorded')}",
+                        f"- Registry updated at: {metadata.get('registry_updated_at', 'Not recorded')}",
+                        f"- Results status known: {self._format_value(metadata.get('results_status_known'))}",
+                        f"- Results posted observed: {self._format_value(metadata.get('results_posted_observed'))}",
+                        f"- Source: {record.get('source_url') or 'Not recorded'}",
+                        "",
+                    ])
+            else:
+                lines.extend(["- No registry verification evidence recorded.", ""])
+
+            lines.extend(["#### PubMed search coverage", ""])
+            search_records = [
+                record for record in item.get("evidence_records", [])
+                if record.get("source_type") == "pubmed_search"
+            ]
+            if search_records:
+                for record in search_records:
+                    metadata = record.get("metadata_json") or {}
+                    lines.extend([
+                        f"**Search observation:** {record.get('observed_at', 'Not recorded')}",
+                        f"- Exact query: `{metadata.get('query', 'Not recorded')}`",
+                        f"- Retrieved at: {metadata.get('retrieved_at', 'Not recorded')}",
+                        f"- Reported result count: {metadata.get('reported_result_count', 'Not recorded')}",
+                        f"- Returned PMID count: {metadata.get('returned_pmid_count', 'Not recorded')}",
+                        f"- Fetched record count: {metadata.get('fetched_record_count', 'Not recorded')}",
+                        f"- PMIDs: {', '.join(str(x) for x in metadata.get('pmids', [])) or 'None returned'}",
+                        "",
+                    ])
+            else:
+                lines.extend(["- No PubMed search evidence recorded.", ""])
+
+            lines.extend(["#### Publication candidates", ""])
+            candidate_records = [
+                record for record in item.get("evidence_records", [])
+                if record.get("source_type") == "pubmed_publication_candidate"
+            ]
+            if candidate_records:
+                for record in candidate_records:
+                    metadata = record.get("metadata_json") or {}
+                    lines.extend([
+                        f"**PMID:** {metadata.get('pmid', record.get('source_id', 'Not recorded'))}",
+                        f"- Title and abstract: {record.get('excerpt') or 'Not recorded'}",
+                        f"- DOI: {metadata.get('doi') or 'Not recorded'}",
+                        f"- Publication date: {metadata.get('publication_date') or 'Not recorded'}",
+                        f"- Journal: {metadata.get('journal') or 'Not recorded'}",
+                        f"- Authors: {', '.join(str(x) for x in metadata.get('authors', [])) or 'Not recorded'}",
+                        f"- Trial IDs mentioned: {', '.join(str(x) for x in metadata.get('trial_ids_mentioned', [])) or 'None extracted'}",
+                        f"- Matched to current trial: {self._format_value(metadata.get('matched_to_current_trial'))}",
+                        f"- Match method: {metadata.get('match_method') or 'No match recorded'}",
+                        f"- Match confidence: {self._format_value(metadata.get('match_confidence'))}",
+                        f"- Matcher verified flag: {self._format_value(metadata.get('match_verified'))}",
+                        f"- PubMed URL: {record.get('source_url') or 'Not recorded'}",
+                        "",
+                    ])
+            else:
+                lines.extend(["- No publication candidate evidence records were stored for this finding.", ""])
+
+            lines.extend(["#### Verification history", ""])
+            verification_history = item.get("verification_history") or []
+            if verification_history:
+                for index, verification in enumerate(verification_history, start=1):
+                    lines.extend([
+                        f"**Verification run {index}**",
+                        f"- Verification ID: `{verification.get('verification_id', 'Not recorded')}`",
+                        f"- Started: {verification.get('started_at', 'Not recorded')}",
+                        f"- Completed: {verification.get('completed_at', 'Not recorded')}",
+                        f"- Overall status: {verification.get('status', 'Not recorded')}",
+                        f"- Registry status: {(verification.get('registry') or {}).get('status', 'Not recorded')}",
+                        f"- PubMed status: {(verification.get('pubmed') or {}).get('status', 'Not recorded')}",
+                        "",
+                    ])
+            else:
+                lines.extend(["- No verification history recorded.", ""])
+
+            lines.extend(["#### Reassessment history", ""])
+            reassessments = item.get("reassessment_history") or []
+            if reassessments:
+                for index, record in enumerate(reassessments, start=1):
+                    lines.extend([
+                        f"**Reassessment {index}**",
+                        f"- Date: {record.get('reassessed_at', 'Not recorded')}",
+                        f"- Previous score: {self._format_value(record.get('previous_stored_confidence'))}",
+                        f"- Evidence-quality score: {self._format_value(record.get('evidence_quality_score'))}",
+                        f"- Band: {record.get('evidence_quality_band', 'Not recorded')}",
+                        f"- Review status at reassessment: {record.get('review_status_at_reassessment', 'Not recorded')}",
+                        "",
+                    ])
+            else:
+                lines.extend(["- No reassessment history recorded.", ""])
+
+            lines.extend(["#### Human review history", ""])
+            if item.get("review_history"):
+                for review in item["review_history"]:
+                    lines.extend([
+                        f"- Decision: **{review.get('decision', 'Not recorded')}**",
+                        f"  - Reviewer: {review.get('reviewer', 'Not recorded')}",
+                        f"  - Timestamp: {review.get('created_at', 'Not recorded')}",
+                        f"  - Notes: {review.get('notes') or 'No notes recorded'}",
+                    ])
+            else:
+                lines.append("- No review history recorded.")
+
+            lines.extend(["", "#### Audit history", ""])
+            if item.get("audit_history"):
+                for audit in item["audit_history"]:
+                    lines.append(
+                        f"- Action: {audit.get('action', 'Not recorded')}; "
+                        f"Actor: {audit.get('actor', 'Not recorded')}; "
+                        f"Date: {audit.get('created_at', 'Not recorded')}"
+                    )
+                    details = audit.get("details")
+                    if details:
+                        lines.append(
+                            f"  - Details: `{json.dumps(details, ensure_ascii=False, default=str)}`"
+                        )
+            else:
+                lines.append("- No audit history recorded.")
+
+            lines.extend([
+                "",
+                f"- Evidence records attached to this finding: {item.get('evidence_record_count', 0)}",
+                "",
+                "---",
+                "",
+            ])
+
+        lines.extend([
+            "## Interpretation and limitations",
+            "",
+            report.get("disclaimer", self.DISCLAIMER),
+            "",
+            "A completed verification run means the recorded retrieval and processing steps completed; "
+            "it does not mean a publication was found, that a publication is definitively linked to a "
+            "trial, or that the research-integrity signal is confirmed.",
+            "",
+        ])
+        return "\n".join(lines)
+
+    def save(
+        self,
+        report: dict[str, Any],
+        output_dir: str | Path = "data/exports",
+    ) -> dict[str, str]:
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        investigation = report.get("investigation", {})
+        investigation_id = str(investigation.get("id", "investigation"))
+        markdown_path = output_path / f"{investigation_id}.md"
+        json_path = output_path / f"{investigation_id}.json"
+
+        markdown_path.write_text(
+            self.to_markdown(report),
+            encoding="utf-8",
+        )
+        json_path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8",
+        )
+
+        return {
+            "markdown": str(markdown_path),
+            "json": str(json_path),
+        }
+
+
+========== database\models.py ==========
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from database.connection import Base
+from config.settings import settings
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Trial(Base):
+    __tablename__ = "trials"
+
+    nct_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    brief_summary: Mapped[str] = mapped_column(Text, default="")
+    overall_status: Mapped[str] = mapped_column(String(80), index=True, default="UNKNOWN")
+    study_type: Mapped[str] = mapped_column(String(80), default="")
+    phase: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    sponsor_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sponsors.id"), nullable=True, index=True
+    )
+    start_date: Mapped[str] = mapped_column(String(40), default="")
+    primary_completion_date: Mapped[str] = mapped_column(String(40), default="")
+    completion_date: Mapped[str] = mapped_column(String(40), default="")
+    results_posted: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    conditions: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    interventions: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    primary_outcomes: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    adverse_events: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    source_url: Mapped[str] = mapped_column(Text, default="")
+    raw_record: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    source_updated_at: Mapped[str] = mapped_column(String(50), default="")
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+    sponsor: Mapped["Sponsor | None"] = relationship(back_populates="trials")
+    trial_publications: Mapped[list["TrialPublication"]] = relationship(
+        back_populates="trial", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (Index("ix_trials_status_completion", "overall_status", "completion_date"),)
+
+
+class Publication(Base):
+    __tablename__ = "publications"
+
+    pmid: Mapped[str] = mapped_column(String(30), primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    abstract: Mapped[str] = mapped_column(Text, default="")
+    publication_date: Mapped[str] = mapped_column(String(80), default="")
+    doi: Mapped[str] = mapped_column(String(255), default="", index=True)
+    authors: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    journal: Mapped[str] = mapped_column(String(500), default="")
+    trial_ids_mentioned: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    source_url: Mapped[str] = mapped_column(Text, default="")
+    raw_record: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    trial_publications: Mapped[list["TrialPublication"]] = relationship(
+        back_populates="publication", cascade="all, delete-orphan"
+    )
+
+
+class TrialPublication(Base):
+    __tablename__ = "trial_publications"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    nct_id: Mapped[str] = mapped_column(ForeignKey("trials.nct_id", ondelete="CASCADE"))
+    pmid: Mapped[str] = mapped_column(ForeignKey("publications.pmid", ondelete="CASCADE"))
+    match_method: Mapped[str] = mapped_column(String(40), default="unknown")
+    match_confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    trial: Mapped[Trial] = relationship(back_populates="trial_publications")
+    publication: Mapped[Publication] = relationship(back_populates="trial_publications")
+
+    __table_args__ = (
+        UniqueConstraint("nct_id", "pmid", name="uq_trial_publication"),
+        Index("ix_trial_publications_confidence", "match_confidence"),
+    )
+
+
+class Sponsor(Base):
+    __tablename__ = "sponsors"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(500), unique=True, index=True)
+    sponsor_type: Mapped[str] = mapped_column(String(100), default="")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    trials: Mapped[list[Trial]] = relationship(back_populates="sponsor")
+
+
+class Investigator(Base):
+    __tablename__ = "investigators"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    full_name: Mapped[str] = mapped_column(String(300), index=True)
+    affiliation: Mapped[str] = mapped_column(String(500), default="")
+    orcid: Mapped[str] = mapped_column(String(40), unique=True, nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class Investigation(Base):
+    __tablename__ = "investigations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    query: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(40), default="created", index=True)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    records_examined: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    findings: Mapped[list["Finding"]] = relationship(
+        back_populates="investigation", cascade="all, delete-orphan"
+    )
+
+
+class Finding(Base):
+    __tablename__ = "findings"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    investigation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("investigations.id", ondelete="CASCADE"), index=True
+    )
+    agent_name: Mapped[str] = mapped_column(String(100), index=True)
+    category: Mapped[str] = mapped_column(String(120), index=True)
+    severity: Mapped[str] = mapped_column(String(30), default="low")
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    title: Mapped[str] = mapped_column(Text)
+    explanation: Mapped[str] = mapped_column(Text)
+    nct_id: Mapped[str | None] = mapped_column(ForeignKey("trials.nct_id"), nullable=True)
+    source_url: Mapped[str] = mapped_column(Text, default="")
+    evidence_summary: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    review_status: Mapped[str] = mapped_column(String(40), default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    investigation: Mapped[Investigation] = relationship(back_populates="findings")
+    evidence_items: Mapped[list["Evidence"]] = relationship(
+        back_populates="finding", cascade="all, delete-orphan"
+    )
+
+
+class Evidence(Base):
+    __tablename__ = "evidence"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    finding_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("findings.id", ondelete="CASCADE"), index=True
+    )
+    source_type: Mapped[str] = mapped_column(String(50))
+    source_id: Mapped[str] = mapped_column(String(100), default="")
+    source_url: Mapped[str] = mapped_column(Text, default="")
+    excerpt: Mapped[str] = mapped_column(Text, default="")
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+
+    finding: Mapped[Finding] = relationship(back_populates="evidence_items")
+
+
+class MemoryEntry(Base):
+    __tablename__ = "memory_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    layer: Mapped[str] = mapped_column(String(30), index=True)
+    memory_key: Mapped[str] = mapped_column(String(255), index=True)
+    content: Mapped[str] = mapped_column(Text)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(settings.embedding_dimension), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class Review(Base):
+    __tablename__ = "reviews"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    finding_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("findings.id", ondelete="CASCADE"), index=True
+    )
+    reviewer: Mapped[str] = mapped_column(String(200), default="local_user")
+    decision: Mapped[str] = mapped_column(String(40))
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    action: Mapped[str] = mapped_column(String(120), index=True)
+    entity_type: Mapped[str] = mapped_column(String(100))
+    entity_id: Mapped[str] = mapped_column(String(100), default="")
+    actor: Mapped[str] = mapped_column(String(200), default="system")
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+========== terminal\cli.py ==========
+
+
+from __future__ import annotations
+
+import typer
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from sqlalchemy import text
+
+from config.settings import settings
+from database.connection import engine, get_session
+from database.database_manager import DatabaseManager
+from database.models import Finding, Investigation
+from ingestion.ingestion_pipeline import IngestionPipeline
+from intelligence.report_generator import ReportGenerator
+from memory.memory_manager import MemoryManager
+from review.human_review import HumanReviewManager
+from services.investigation_service import (
+    InvestigationService,
+    investigation_to_dict,
+)
+from services.reassessment_service import ReassessmentService
+from services.evidence_verification_service import (
+    EvidenceVerificationService,
+)
+
+
+app = typer.Typer(
+    name="mosaic",
+    help="MOSAIC - local clinical trial intelligence",
+    no_args_is_help=True,
+)
+
+db_app = typer.Typer(help="Local PostgreSQL operations")
+ingest_app = typer.Typer(help="Import public research records")
+findings_app = typer.Typer(help="Inspect investigation findings")
+review_app = typer.Typer(help="Human review queue")
+memory_app = typer.Typer(help="Inspect the three memory layers")
+
+app.add_typer(db_app, name="db")
+app.add_typer(ingest_app, name="ingest")
+app.add_typer(findings_app, name="findings")
+app.add_typer(review_app, name="review")
+app.add_typer(memory_app, name="memory")
+
+console = Console()
+
+
+# ---------------------------------------------------------
+# DATABASE COMMANDS
+# ---------------------------------------------------------
+
+@db_app.command("init")
+def db_init():
+    """Enable pgvector and create the MOSAIC database tables."""
+    try:
+        DatabaseManager.initialize()
+        console.print(
+            "[green]MOSAIC database initialized successfully.[/green]"
+        )
+    except Exception as exc:
+        console.print(f"[red]Database initialization failed: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+@db_app.command("status")
+def db_status():
+    """Check the local database connection and list tables."""
+    if not DatabaseManager.check_connection():
+        console.print(
+            "[red]PostgreSQL is unavailable. Check DATABASE_URL.[/red]"
+        )
+        raise typer.Exit(1)
+
+    with engine.connect() as connection:
+        result = connection.execute(
+            text(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                ORDER BY table_name
+                """
+            )
+        )
+        tables = [row[0] for row in result.fetchall()]
+
+    console.print("[green]PostgreSQL connection successful.[/green]")
+    console.print(f"Database: {settings.app_name}")
+    console.print(f"Tables found: {len(tables)}")
+
+    table = Table("Database tables")
+
+    for table_name in tables:
+        table.add_row(table_name)
+
+    console.print(table)
+
+
+# ---------------------------------------------------------
+# INGESTION COMMANDS
+# ---------------------------------------------------------
+
+@ingest_app.command("trials")
+def ingest_trials(
+    query: str = typer.Option(
+        ...,
+        help="ClinicalTrials.gov search query",
+    ),
+    page_size: int = typer.Option(50, min=1, max=100),
+    pages: int = typer.Option(1, min=1, max=100),
+):
+    """Ingest trial records from ClinicalTrials.gov."""
+    try:
+        with get_session() as db:
+            pipeline = IngestionPipeline(db)
+            result = pipeline.ingest_trials(
+                query=query,
+                page_size=page_size,
+                max_pages=pages,
+            )
+
+        console.print(
+            "[green]ClinicalTrials.gov ingestion completed.[/green]"
+        )
+        console.print(result)
+
+    except Exception as exc:
+        console.print(f"[red]Trial ingestion failed: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+@ingest_app.command("pubmed")
+def ingest_pubmed(
+    query: str = typer.Option(
+        ...,
+        help="PubMed search query",
+    ),
+    max_records: int = typer.Option(100, min=1, max=5000),
+):
+    """Ingest publication records from PubMed."""
+    try:
+        with get_session() as db:
+            pipeline = IngestionPipeline(db)
+            result = pipeline.ingest_publications(
+                query=query,
+                max_records=max_records,
+            )
+
+        console.print("[green]PubMed ingestion completed.[/green]")
+        console.print(result)
+
+    except Exception as exc:
+        console.print(f"[red]Publication ingestion failed: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------
+# INVESTIGATION COMMAND
+# ---------------------------------------------------------
+
+@app.command()
+def investigate(
+    query: str = typer.Option(
+        ...,
+        help="Investigation search query",
+    ),
+    limit: int = typer.Option(100, min=1, max=1000),
+):
+    """Run the MOSAIC multi-agent investigation."""
+    try:
+        with get_session() as db:
+            investigation = InvestigationService(db).run(query, limit)
+            data = investigation_to_dict(investigation)
+
+        console.print(
+            Panel(
+                f"ID: {data['id']}\n{data['summary']}",
+                title="MOSAIC Investigation",
+            )
+        )
+
+        table = Table(
+            "Agent",
+            "Severity",
+            "Confidence",
+            "Review",
+            "Finding",
+        )
+
+        for item in data["findings"]:
+            table.add_row(
+                item["agent_name"],
+                item["severity"],
+                f"{item['confidence']:.0%}",
+                item["review_status"],
+                item["title"],
+            )
+
+        console.print(table)
+
+    except Exception as exc:
+        console.print(f"[red]Investigation failed: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------
+# REPORT COMMAND
+# ---------------------------------------------------------
+
+@app.command()
+def report(investigation_id: str):
+    """Generate Markdown and JSON reports for an investigation."""
+    try:
+        with get_session() as db:
+            investigation = db.get(
+                Investigation,
+                investigation_id,
+            )
+
+            if investigation is None:
+                console.print("[red]Investigation not found.[/red]")
+                raise typer.Exit(1)
+
+            findings = list(investigation.findings)
+
+            reviews = []
+            evidence_records = []
+            audit_logs = []
+
+            if findings:
+                finding_ids = [
+                    item.id for item in findings
+                ]
+
+                from database.models import AuditLog, Evidence, Review
+
+                reviews = (
+                    db.query(Review)
+                    .filter(Review.finding_id.in_(finding_ids))
+                    .order_by(Review.created_at.asc())
+                    .all()
+                )
+
+                evidence_records = (
+                    db.query(Evidence)
+                    .filter(Evidence.finding_id.in_(finding_ids))
+                    .order_by(Evidence.observed_at.asc())
+                    .all()
+                )
+
+                audit_logs = (
+                    db.query(AuditLog)
+                    .filter(
+                        AuditLog.entity_type == "finding",
+                        AuditLog.entity_id.in_(
+                            [str(item) for item in finding_ids]
+                        ),
+                    )
+                    .order_by(AuditLog.created_at.asc())
+                    .all()
+                )
+
+            generator = ReportGenerator()
+
+            report_data = generator.build_report(
+                investigation=investigation,
+                findings=findings,
+                reviews=reviews,
+                audit_logs=audit_logs,
+                evidence_records=evidence_records,
+            )
+
+            paths = generator.save(report_data)
+
+        console.print("[green]Reports saved successfully.[/green]")
+        console.print(f"Markdown: {paths['markdown']}")
+        console.print(f"JSON: {paths['json']}")
+
+    except typer.Exit:
+        raise
+
+    except Exception as exc:
+        console.print(f"[red]Report generation failed: {exc}[/red]")
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------
+# HISTORICAL REASSESSMENT COMMAND
+# ---------------------------------------------------------
+
+@app.command()
+def reassess(
+    investigation_id: str = typer.Option(
+        ...,
+        "--investigation-id",
+        help="Investigation UUID to reassess",
+    ),
+):
+    """Reassess historical findings using the evidence-quality framework."""
+    try:
+        with get_session() as db:
+            result = ReassessmentService(db).reassess_investigation(
+                investigation_id
+            )
+
+        console.print(
+            Panel(
+                f"Investigation: {result['investigation_id']}\n"
+                f"Findings reassessed: {result['findings_reassessed']}",
+                title="MOSAIC Historical Reassessment",
+            )
+        )
+
+        if not result["results"]:
+            console.print(
+                result.get("message", "No findings to reassess.")
+            )
+            return
+
+        table = Table(
+            "Finding",
+            "Previous Score",
+            "New Evidence Score",
+            "Band",
+            "Warnings",
+            "Review Status",
+        )
+
+        for item in result["results"]:
+            previous = item.get("previous_stored_confidence")
+            previous_text = (
+                f"{float(previous):.2f}"
+                if previous is not None
+                else "N/A"
+            )
+
+            score = item.get("evidence_quality_score")
+            score_text = (
+                f"{float(score):.2f}"
+                if score is not None
+                else "N/A"
+            )
+
+            table.add_row(
+                str(item["finding_id"])[:8],
+                previous_text,
+                score_text,
+                str(item["evidence_quality_band"]),
+                str(item["warning_count"]),
+                str(item["review_status"]),
+            )
+
+        console.print(table)
+        console.print(
+            "[green]Reassessment history and audit records saved.[/green]"
+        )
+
+    except (ValueError, LookupError) as exc:
+        console.print(f"[red]Reassessment failed: {exc}[/red]")
+        raise typer.Exit(1)
+
+    except Exception as exc:
+        console.print(
+            f"[red]Unexpected reassessment error: {exc}[/red]"
+        )
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------
+# EVIDENCE VERIFICATION COMMAND
+# ---------------------------------------------------------
+
+@app.command()
+def verify(
+    investigation_id: str = typer.Option(
+        ...,
+        "--investigation-id",
+        help="Investigation UUID whose findings should be verified",
+    ),
+    max_records_per_query: int = typer.Option(
+        50,
+        "--max-records-per-query",
+        min=1,
+        max=500,
+        help="Maximum PubMed records retrieved for each search query",
+    ),
+):
+    """Refresh registry records and verify publication coverage."""
+    try:
+        with get_session() as db:
+            result = EvidenceVerificationService(db).verify_investigation(
+                investigation_id=investigation_id,
+                max_records_per_query=max_records_per_query,
+            )
+
+        console.print(
+            Panel(
+                f"Investigation: {result['investigation_id']}\n"
+                f"Findings examined: {result['findings_examined']}\n"
+                f"Findings verified: {result['findings_verified']}\n"
+                f"Incomplete or skipped: "
+                f"{result['findings_incomplete_or_skipped']}",
+                title="MOSAIC Evidence Verification",
+            )
+        )
+
+        if not result["results"]:
+            console.print(
+                result.get("message", "No findings to verify.")
+            )
+            return
+
+        table = Table(
+            "Finding",
+            "NCT ID",
+            "Registry",
+            "PubMed",
+            "Review Status",
+        )
+
+        for item in result["results"]:
+            registry_status = item.get(
+                "registry", {}
+            ).get("status", "N/A")
+
+            pubmed_status = item.get(
+                "pubmed", {}
+            ).get("status", "N/A")
+
+            table.add_row(
+                str(item["finding_id"])[:8],
+                str(item.get("nct_id") or "N/A"),
+                str(registry_status),
+                str(pubmed_status),
+                str(item.get("review_status_preserved", "N/A")),
+            )
+
+        console.print(table)
+
+        console.print(
+            "[green]Verification history and evidence records saved.[/green]"
+        )
+        console.print(
+            "[yellow]Verification does not automatically confirm findings.[/yellow]"
+        )
+
+    except (ValueError, LookupError) as exc:
+        console.print(f"[red]Verification failed: {exc}[/red]")
+        raise typer.Exit(1)
+
+    except Exception as exc:
+        console.print(
+            f"[red]Unexpected verification error: {exc}[/red]"
+        )
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------
+# FINDINGS COMMANDS
+# ---------------------------------------------------------
+
+@findings_app.command("list")
+def findings_list(
+    status: str = typer.Option("pending"),
+    limit: int = typer.Option(50, min=1, max=500),
+):
+    """List findings, optionally filtered by review status."""
+    with get_session() as db:
+        query = db.query(Finding)
+
+        if status.lower() != "all":
+            query = query.filter(
+                Finding.review_status == status
+            )
+
+        rows = (
+            query.order_by(Finding.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+
+        table = Table(
+            "ID",
+            "Agent",
+            "Severity",
+            "Confidence",
+            "Status",
+            "Title",
+        )
+
+        for item in rows:
+            table.add_row(
+                str(item.id),
+                item.agent_name,
+                item.severity,
+                f"{item.confidence:.0%}",
+                item.review_status,
+                item.title,
+            )
+
+    console.print(table)
+
+
+@findings_app.command("show")
+def finding_show(finding_id: str):
+    """Show the full details and evidence of one finding."""
+    with get_session() as db:
+        item = db.get(Finding, finding_id)
+
+        if item is None:
+            console.print("[red]Finding not found.[/red]")
+            raise typer.Exit(1)
+
+        content = (
+            f"{item.explanation}\n\n"
+            f"Trial: {item.nct_id or 'Not specified'}\n"
+            f"Source: {item.source_url or 'Not supplied'}\n"
+            f"Evidence: {item.evidence_summary}\n"
+            f"Review status: {item.review_status}"
+        )
+
+        console.print(
+            Panel(content, title=item.title)
+        )
+
+
+# ---------------------------------------------------------
+# HUMAN REVIEW COMMANDS
+# ---------------------------------------------------------
+
+@review_app.command("list")
+def review_list(
+    limit: int = typer.Option(50, min=1, max=500),
+):
+    """Show findings awaiting human review."""
+    with get_session() as db:
+        rows = HumanReviewManager(db).pending_findings(limit)
+
+        table = Table(
+            "Finding ID",
+            "Agent",
+            "Severity",
+            "Confidence",
+            "Title",
+        )
+
+        for item in rows:
+            table.add_row(
+                str(item.id),
+                item.agent_name,
+                item.severity,
+                f"{item.confidence:.0%}",
+                item.title,
+            )
+
+    console.print(table)
+
+
+@review_app.command("decide")
+def review_decide(
+    finding_id: str,
+    decision: str = typer.Option(
+        ...,
+        help="confirmed, rejected, or needs_more_evidence",
+    ),
+    notes: str = typer.Option(
+        "",
+        help="Reason for the review decision",
+    ),
+):
+    """Save a human decision and update procedural memory."""
+    try:
+        with get_session() as db:
+            item = HumanReviewManager(db).submit_decision(
+                finding_id,
+                decision,
+                notes,
+            )
+
+        console.print(
+            f"[green]Saved review decision: {item.review_status}[/green]"
+        )
+
+    except (ValueError, LookupError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
+
+# ---------------------------------------------------------
+# MEMORY COMMANDS
+# ---------------------------------------------------------
+
+@memory_app.command("inspect")
+def memory_inspect(
+    layer: str = typer.Option(
+        "all",
+        help="all, episodic, procedural, semantic",
+    ),
+    limit: int = typer.Option(30, min=1, max=200),
+):
+    """Inspect stored memory entries."""
+    if layer not in {"all", "episodic", "procedural", "semantic"}:
+        raise typer.BadParameter("Invalid memory layer.")
+
+    with get_session() as db:
+        manager = MemoryManager(db)
+
+        if layer == "all":
+            entries = manager.inspect(limit=limit)
+            flattened = [
+                item
+                for group in entries.values()
+                for item in group
+            ]
+        else:
+            flattened = manager.inspect(layer, limit)
+
+        table = Table(
+            "Layer",
+            "Type",
+            "Content",
+            "Created",
+        )
+
+        for item in flattened:
+            table.add_row(
+                str(getattr(item, "layer", "")),
+                str(getattr(item, "entry_type", "")),
+                str(getattr(item, "content", ""))[:100],
+                str(getattr(item, "created_at", "")),
+            )
+
+    console.print(table)
+
+
+# ---------------------------------------------------------
+# LOCAL API COMMAND
+# ---------------------------------------------------------
+
+@app.command()
+def api(
+    host: str = typer.Option("127.0.0.1"),
+    port: int = typer.Option(8000, min=1, max=65535),
+):
+    """Start the local FastAPI backend."""
+    import uvicorn
+
+    uvicorn.run(
+        "api.main:app",
+        host=host,
+        port=port,
+        reload=settings.debug,
+    )
+
+
+# ---------------------------------------------------------
+# APPLICATION ENTRY POINT
+# ---------------------------------------------------------
+
+if __name__ == "__main__":
+    app()

@@ -12,7 +12,7 @@ export function Status({ value }: { value?: string }) {
   const cls = ["completed", "confirmed", "healthy", "ready", "connected"].includes(s) ? "good" :
     ["pending", "needs_more_evidence", "running", "in_progress"].includes(s) ? "warn" :
     ["rejected", "failed", "unhealthy", "error"].includes(s) ? "bad" : "neutral";
-  return <span className={`status-chip ${cls}`}><i/>{(value || "Unknown").replaceAll("_", " ")}</span>;
+  return <span className={`status-chip ${cls}`}><i/>{(value || "Unknown").replace(/_/g, " ")}</span>;
 }
 export function Empty({ title, detail }: { title: string; detail: string }) {
   return <div className="empty-state"><div className="empty-icon"><Search size={20}/></div><b>{title}</b><p>{detail}</p></div>;
